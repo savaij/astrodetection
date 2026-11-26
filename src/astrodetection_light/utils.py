@@ -1,19 +1,87 @@
 import pandas as pd
 import numpy as np
 from collections import Counter
+from datetime import date, timedelta
 import re
 import warnings
 import networkx as nx
 from networkx.algorithms import community
 from ipysigma import Sigma
-from typing import Iterable, Optional, Dict, Union
+from typing import Iterable, Optional, Dict, Tuple, TypeVar, Union
 
 from sklearn.metrics.pairwise import cosine_similarity, linear_kernel
 from sklearn.feature_extraction.text import TfidfTransformer
 from scipy.sparse import csr_matrix
 from pandas.api.types import CategoricalDtype
 
-def copypasta_score(matches, df, threshold=1):
+
+_Result = TypeVar("_Result")
+_InspectionResult = Union[_Result, Tuple[_Result, dict]]
+
+
+def _json_value(value):
+    """Convert a detail value or identifier to a JSON-compatible value."""
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if pd.isna(value):
+        return None
+    if isinstance(value, np.datetime64):
+        return pd.Timestamp(value).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, (timedelta, np.timedelta64)):
+        return pd.Timedelta(value).isoformat()
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        value = float(value)
+        return value if np.isfinite(value) else str(value)
+    if isinstance(value, (str, int)):
+        return value
+    return str(value)
+
+
+def _percentage_details(rows, numerator, denominator):
+    details = {"rows": rows, "numerator": int(numerator), "denominator": int(denominator)}
+    if denominator == 0:
+        details["reason"] = "No eligible rows or accounts in the denominator."
+    return details
+
+
+def _account_ids(df, username_col):
+    return df[username_col] if username_col in df.columns else df.index.to_series()
+
+
+def _account_rows(df, username_col, **values):
+    fields = ("account", *values)
+    return [
+        {field: _json_value(value) for field, value in zip(fields, row)}
+        for row in zip(_account_ids(df, username_col), *values.values())
+    ]
+
+
+def _creation_week_rows(unit_ids, weeks, week_counts):
+    members = unit_ids.groupby(weeks, sort=False).agg(list)
+    return [
+        {
+            "week_start": week.start_time.date().isoformat(),
+            "count": int(count),
+            "members": _json_value(members[week]),
+        }
+        for week, count in week_counts.items()
+    ]
+
+
+def _activity_rows(counts):
+    return [
+        {"account": _json_value(account), "activity_count": int(count)}
+        for account, count in counts.items() if count > 0
+    ]
+
+
+def copypasta_score(matches, df, threshold=1, *, inspection=False):
     """
     Calculates the percentage of rows in `df` that appear in `matches` 
     at least `threshold` times.
@@ -24,15 +92,22 @@ def copypasta_score(matches, df, threshold=1):
         threshold (int): Minimum number of occurrences to consider a match.
 
     Returns:
-        dict: {'tweet_in_cluster (%)': value}
+        Percentage of rows with at least `threshold` matches.
     """
     all_matches = list(matches['source']) + list(matches['target'])
     match_counts = Counter(all_matches)
     counts_series = df.index.to_series().map(match_counts).fillna(0)
     mask = counts_series >= threshold
-    score = len(df[mask]) / len(df) * 100
+    count = len(df[mask])
+    if not inspection:
+        return count / len(df) * 100
 
-    return score
+    score = count / len(df) * 100 if len(df) else None
+    rows = [
+        {"post_id": _json_value(post_id), "match_count": int(matches_count)}
+        for post_id, matches_count in counts_series[mask].items()
+    ]
+    return score, _percentage_details(rows, count, len(df))
 
 
 def copypasta_score_hub(
@@ -41,7 +116,9 @@ def copypasta_score_hub(
     threshold: Optional[float] = None,
     weight_col: str = "weight",
     dup_types: Optional[Union[str, Iterable[str]]] = None,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """Calculate the percentage of posts in the largest similarity component.
 
     ``G`` is the post-level network returned by ``create_network(...,
@@ -73,6 +150,8 @@ def copypasta_score_hub(
         )
 
     if df.empty:
+        if inspection:
+            return 0.0, {**_percentage_details([], 0, len(df)), "component_sizes": []}
         return 0.0
 
     if not df.index.is_unique:
@@ -93,7 +172,9 @@ def copypasta_score_hub(
     # semantic_faiss emits unordered pairs. create_network stores them in a
     # DiGraph for visualization, but direction has no meaning for components.
     filtered_graph = nx.Graph()
+    post_ids = {} if inspection else None
     for source, target, edge_data in G.edges(data=True):
+        source_id, target_id = source, target
         source = str(source)
         target = str(target)
 
@@ -117,15 +198,25 @@ def copypasta_score_hub(
                 ) from exc
 
         filtered_graph.add_edge(source, target, **edge_data)
+        if inspection:
+            post_ids.setdefault(source, source_id)
+            post_ids.setdefault(target, target_id)
 
-    if filtered_graph.number_of_edges() == 0:
-        return 0.0
+    components = nx.connected_components(filtered_graph)
+    if not inspection:
+        largest_component = max(components, key=len, default=())
+        return len(largest_component) / len(df) * 100
 
-    largest_component = max(nx.connected_components(filtered_graph), key=len)
-    return len(largest_component) / len(df) * 100
+    components = list(components)
+    largest_component = max(components, key=len, default=())
+    rows = [{"post_id": _json_value(post_ids[post_id])} for post_id in sorted(largest_component)]
+    count = len(largest_component)
+    details = _percentage_details(rows, count, len(df))
+    details["component_sizes"] = sorted((len(c) for c in components), reverse=True)
+    return count / len(df) * 100, details
 
 
-def get_top_users(df, percent=1, username_col: str = 'username'):
+def get_top_users(df, percent=1, username_col: str = 'username', *, inspection=False):
     """Calculate the percentage of posts coming from the top *percent* most active users.
 
     Parameters:
@@ -149,9 +240,12 @@ def get_top_users(df, percent=1, username_col: str = 'username'):
     # Filter the original dataframe to include only these users
     top_users_df = df[df[username_col].isin(top_users.index)]
 
-    len(top_users_df) / len(df) * 100
+    if not inspection:
+        return len(top_users_df) / len(df) * 100, top_x_percent_count
 
-    return len(top_users_df) / len(df) * 100 , top_x_percent_count
+    score = len(top_users_df) / len(df) * 100 if len(df) else None
+    details = _percentage_details(_activity_rows(top_users), len(top_users_df), len(df))
+    return (score, top_x_percent_count), details
 
 
 def _evenness(counts) -> Optional[float]:
@@ -178,7 +272,9 @@ def _evenness(counts) -> Optional[float]:
     return h / np.log2(len(counts)) * 100
 
 
-def account_activity_evenness(df: pd.DataFrame, username_col: str = 'username') -> Optional[float]:
+def account_activity_evenness(
+    df: pd.DataFrame, username_col: str = 'username', *, inspection: bool = False,
+) -> _InspectionResult[Optional[float]]:
     """
     Calculate how evenly posts are spread across accounts.
 
@@ -192,9 +288,15 @@ def account_activity_evenness(df: pd.DataFrame, username_col: str = 'username') 
     Returns:
         float | None: Evenness index (0-100), or None with fewer than 2 accounts.
     """
-    user_post_counts = df[username_col].value_counts().values.astype(float)
+    user_post_counts = df[username_col].value_counts()
+    score = _evenness(user_post_counts.values)
+    if not inspection:
+        return score
 
-    return _evenness(user_post_counts)
+    details = {"rows": _activity_rows(user_post_counts)}
+    if score is None:
+        details["reason"] = "Fewer than two accounts with activity."
+    return score, details
 
 
 def calculate_zero_fw_score(
@@ -203,7 +305,9 @@ def calculate_zero_fw_score(
     following_col: str = 'following',
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of rows where both 'followers' and 'following' are less than 1.
     
@@ -218,9 +322,13 @@ def calculate_zero_fw_score(
         df = df.drop_duplicates(subset=[username_col]).copy()
 
     mask = (df[followers_col] < 1) & (df[following_col] < 1)
-    zero_score = len(df[mask]) / len(df) * 100 if len(df) > 0 else 0
+    selected = df[mask]
+    zero_score = len(selected) / len(df) * 100 if len(df) > 0 else 0
+    if not inspection:
+        return zero_score
 
-    return zero_score
+    rows = _account_rows(selected, username_col, followers=selected[followers_col], following=selected[following_col])
+    return zero_score, _percentage_details(rows, len(selected), len(df))
 
 def calculate_low_fw_score(
     df: pd.DataFrame,
@@ -230,7 +338,9 @@ def calculate_low_fw_score(
     n_followers: int = 10,
     n_following: int = 10,
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of rows where both 'followers' and 'following' are less than specified thresholds.
     
@@ -246,9 +356,13 @@ def calculate_low_fw_score(
         df = df.drop_duplicates(subset=[username_col]).copy()
 
     mask = (df[followers_col] < n_followers) & (df[following_col] < n_following)
-    low_fw_score = len(df[mask]) / len(df) * 100 if len(df) > 0 else 0
+    selected = df[mask]
+    low_fw_score = len(selected) / len(df) * 100 if len(df) > 0 else 0
+    if not inspection:
+        return low_fw_score
 
-    return low_fw_score
+    rows = _account_rows(selected, username_col, followers=selected[followers_col], following=selected[following_col])
+    return low_fw_score, _percentage_details(rows, len(selected), len(df))
 
 def following_followers_ratio_score(
     df: pd.DataFrame,
@@ -257,7 +371,9 @@ def following_followers_ratio_score(
     username_col: str = 'username',
     ratio_threshold: float = 10,
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of rows where following / followers exceeds `ratio_threshold`.
 
@@ -272,6 +388,8 @@ def following_followers_ratio_score(
         float: Percentage (0-100) of rows above the ratio threshold.
     """
     if len(df) == 0:
+        if inspection:
+            return 0, _percentage_details([], 0, 0)
         return 0
 
     if deduplicate_accounts and username_col in df.columns:
@@ -282,7 +400,17 @@ def following_followers_ratio_score(
     ratio = df[following_col] / df[followers_col]
     mask = ratio > ratio_threshold
 
-    return mask.sum() / len(df) * 100
+    count = mask.sum()
+    score = count / len(df) * 100
+    if not inspection:
+        return score
+
+    selected = df[mask]
+    rows = _account_rows(
+        selected, username_col, followers=selected[followers_col],
+        following=selected[following_col], ratio=ratio[mask],
+    )
+    return score, _percentage_details(rows, count, len(df))
 
 def no_image_description_score(
     df: pd.DataFrame,
@@ -290,7 +418,9 @@ def no_image_description_score(
     avatar_col: str = 'avatar',
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of users with no bio and a default/empty/missing avatar.
     
@@ -314,9 +444,20 @@ def no_image_description_score(
     )
 
     mask = mask_desc & mask_image
-    zero_score = len(df[mask]) / len(df) * 100 if len(df) > 0 else 0
+    selected = df[mask]
+    zero_score = len(selected) / len(df) * 100 if len(df) > 0 else 0
+    if not inspection:
+        return zero_score
 
-    return zero_score
+    rows = _account_rows(
+        selected, username_col,
+        bio_status=("missing" if missing else "empty" for missing in selected[bio_col].isna()),
+        avatar_status=(
+            "missing" if pd.isna(avatar) else "empty" if avatar == "" else "default"
+            for avatar in selected[avatar_col]
+        ),
+    )
+    return zero_score, _percentage_details(rows, len(selected), len(df))
 
 def over_tot_post_per_day(
     df: pd.DataFrame,
@@ -324,7 +465,9 @@ def over_tot_post_per_day(
     tweets_per_day_col: str = 'tweets_per_day',
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of users that post more than a specified number of posts per day.
 
@@ -336,28 +479,27 @@ def over_tot_post_per_day(
         df = df.drop_duplicates(subset=[username_col]).copy()
 
     mask = df[tweets_per_day_col] > threshold
-    return mask.value_counts(normalize=True).get(True, 0) * 100
+    score = mask.value_counts(normalize=True).get(True, 0) * 100
+    if not inspection:
+        return score
 
-def _check_username_digits(username: str, num_digits: int) -> bool:
-    """
-    Check if a Twitter username ends with a specified number of digits.
-    
-    Parameters:
-        username (str): The username string to check.
-        num_digits (int): The number of digits the username should end with.
-    
-    Returns:
-        bool: True if the username ends with the specified number of digits, else False.
-    """
+    selected = df[mask]
+    rows = _account_rows(selected, username_col, posts_per_day=selected[tweets_per_day_col])
+    return score, _percentage_details(rows, len(selected), mask.count())
+
+
+def _match_username_digits(username: str, num_digits: int):
     pattern = r'\d{' + str(num_digits) + r'}$'
-    return bool(re.search(pattern, username))
+    return re.search(pattern, username)
 
 def default_handle_score(
     df: pd.DataFrame,
     num_digits: int = 5,
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of usernames that end with a given number of digits.
     
@@ -371,13 +513,21 @@ def default_handle_score(
     if deduplicate_accounts and username_col in df.columns:
         df = df.drop_duplicates(subset=[username_col]).copy()
 
-    matches = df[username_col].apply(lambda x: _check_username_digits(x, num_digits))
+    matches = df[username_col].apply(lambda x: bool(_match_username_digits(x, num_digits)))
     if matches.any():
         n_true = matches.value_counts(normalize=True).get(True, 0) * 100
     else:
         n_true = 0.0
 
-    return n_true
+    if not inspection:
+        return n_true
+
+    selected = df.loc[matches.eq(True), username_col]
+    rows = [
+        {"handle": _json_value(handle), "suffix": _match_username_digits(handle, num_digits).group()}
+        for handle in selected
+    ]
+    return n_true, _percentage_details(rows, len(selected), matches.count())
 
 def check_recent_account(
     df: pd.DataFrame, 
@@ -386,7 +536,9 @@ def check_recent_account(
     age_days_threshold: int = 30,
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-    ):
+    *,
+    inspection: bool = False,
+):
     """
     Calculate the percentage of accounts created within a certain number of days before the tweet date.
     """
@@ -406,9 +558,16 @@ def check_recent_account(
 
     recent_accounts = delta_days < age_days_threshold
 
-    proportion = len(df[recent_accounts]) / len(df) * 100 if len(df) > 0 else 0
+    selected = df[recent_accounts]
+    proportion = len(selected) / len(df) * 100 if len(df) > 0 else 0
+    if not inspection:
+        return proportion
 
-    return proportion
+    rows = _account_rows(
+        selected, username_col, created_at=selected[account_creation_col],
+        activity_at=selected[tweet_date_col], age_days=delta_days[recent_accounts],
+    )
+    return proportion, _percentage_details(rows, len(selected), len(df))
 
 def check_creation_week_cluster(
     df: pd.DataFrame, 
@@ -416,7 +575,9 @@ def check_creation_week_cluster(
     n_weeks: int = 4,
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> float:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[float]:
     """
     Calculate the percentage of accounts created within the top N most common account creation weeks.
     """
@@ -426,14 +587,31 @@ def check_creation_week_cluster(
     creation_weeks = df[account_creation_col].dt.to_period('W')
     week_counts = creation_weeks.value_counts()
 
-    return week_counts[:n_weeks].sum() / len(df) * 100 if len(df) > 0 else 0
+    if not len(df):
+        if inspection:
+            return 0, _percentage_details([], 0, 0)
+        return 0
+
+    top_weeks = week_counts[:n_weeks]
+    count = top_weeks.sum()
+    score = count / len(df) * 100
+    if not inspection:
+        return score
+
+    unit_ids = _account_ids(df, username_col) if deduplicate_accounts else df.index.to_series()
+    rows = _creation_week_rows(unit_ids, creation_weeks, week_counts)
+    for row, week in zip(rows, week_counts.index):
+        row["included"] = week in top_weeks.index
+    return score, _percentage_details(rows, count, len(df))
 
 def creation_week_evenness(
     df: pd.DataFrame,
     account_creation_col: str = 'createdDate',
     username_col: str = 'username',
     deduplicate_accounts: bool = False,
-) -> Optional[float]:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[Optional[float]]:
     """
     Calculate how evenly account creations are spread across weeks.
 
@@ -449,13 +627,23 @@ def creation_week_evenness(
     creation_weeks = pd.to_datetime(df[account_creation_col]).dt.to_period('W')
     week_counts = creation_weeks.value_counts()
 
-    return _evenness(week_counts.values)
+    score = _evenness(week_counts.values)
+    if not inspection:
+        return score
+
+    unit_ids = _account_ids(df, username_col) if deduplicate_accounts else df.index.to_series()
+    details = {"rows": _creation_week_rows(unit_ids, creation_weeks, week_counts)}
+    if score is None:
+        details["reason"] = "Fewer than two creation weeks with valid dates."
+    return score, details
 
 def avg_activity_per_account(
     df: pd.DataFrame,
     username_col: str = 'username',
-    type_col: str = 'row_type'
-) -> dict:
+    type_col: str = 'row_type',
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[dict]:
     """
     Calculate the average number of posts, retweets and total rows per unique account.
 
@@ -466,50 +654,59 @@ def avg_activity_per_account(
         dict: 'avg_posts_per_account', 'avg_retweets_per_account' (both None when
         `type_col` is absent) and 'avg_activity_per_account'.
     """
-    n_users = df[username_col].nunique()
+    accounts = df[username_col]
+    n_users = accounts.nunique()
+    has_types = type_col in df.columns
+    if has_types and (n_users or inspection):
+        posts = df[type_col] == 'post'
+        retweets = df[type_col] == 'retweet'
 
-    if n_users == 0:
-        return {
-            'avg_posts_per_account': None,
-            'avg_retweets_per_account': None,
-            'avg_activity_per_account': None,
-        }
-
-    if type_col in df.columns:
-        avg_posts = (df[type_col] == 'post').sum() / n_users
-        avg_retweets = (df[type_col] == 'retweet').sum() / n_users
-    else:
-        avg_posts = None
-        avg_retweets = None
-
-    return {
-        'avg_posts_per_account': avg_posts,
-        'avg_retweets_per_account': avg_retweets,
-        'avg_activity_per_account': len(df) / n_users,
+    result = {
+        'avg_posts_per_account': posts.sum() / n_users if n_users and has_types else None,
+        'avg_retweets_per_account': retweets.sum() / n_users if n_users and has_types else None,
+        'avg_activity_per_account': len(df) / n_users if n_users else None,
     }
+    if not inspection:
+        return result
 
-def _check_excessive_tags(tweet, threshold=4):
-    """
-    Check if a tweet has more than a specified number of people tagged.
-    
-    Args:
-        tweet (str): The tweet text to analyze.
-        threshold (int): Maximum number of tags allowed (default: 4).
-        
-    Returns:
-        bool: True if the tweet has more than threshold tags, False otherwise.
-    """
-    import re
+    counts = accounts.value_counts()
+    counts = counts[counts > 0]
+    rows = _activity_rows(counts)
+    if has_types:
+        post_counts = accounts[posts].value_counts()
+        retweet_counts = accounts[retweets].value_counts()
+        for account, row in zip(counts.index, rows):
+            row["post_count"] = int(post_counts.get(account, 0))
+            row["retweet_count"] = int(retweet_counts.get(account, 0))
+
+    # Rows without an account contribute to the activity totals used in the averages.
+    missing = accounts.isna()
+    if missing.any():
+        row = {"account": None, "activity_count": int(missing.sum())}
+        if has_types:
+            row.update(post_count=int(posts[missing].sum()), retweet_count=int(retweets[missing].sum()))
+        rows.append(row)
+
+    details = {"rows": rows, "denominator": int(n_users)}
+    if not n_users:
+        details["reason"] = "No rows with an identified account."
+    elif not has_types:
+        details["reason"] = "Activity type is unavailable for the post and retweet averages."
+    return result, details
+
+
+def _mentioned_handles(tweet):
     # Find all @mentions in the tweet using Twitter's username rules
     # Pattern matches @ followed by 1-15 alphanumeric characters or underscores
     # (?<!\w) ensures @ is not preceded by a word character
-    tags = re.findall(r'(?<!\w)@([a-z0-9_]{1,15})', tweet.lower())
-    
-    return len(tags) > threshold
+    return re.findall(r'(?<!\w)@([a-z0-9_]{1,15})', tweet.lower())
 
 def excessive_tags_score(
     df: pd.DataFrame, 
-    tweet_text_col: str = 'tweet'):
+    tweet_text_col: str = 'tweet',
+    *,
+    inspection: bool = False,
+):
     """
     Calculate the excessive tags score for a DataFrame of tweets.
     
@@ -521,9 +718,17 @@ def excessive_tags_score(
         float: Proportion of tweets with excessive tags.
     """
     df = df.dropna(subset=[tweet_text_col])
-    excessive_tagged = df[tweet_text_col].apply(_check_excessive_tags)
-    score = excessive_tagged.sum() / len(df) * 100
-    return score
+    excessive_tagged = df[tweet_text_col].apply(lambda tweet: len(_mentioned_handles(tweet)) > 4)
+    count = excessive_tagged.sum()
+    score = count / len(df) * 100
+    if not inspection:
+        return score
+
+    rows = []
+    for row_id, tweet in df.loc[excessive_tagged.eq(True), tweet_text_col].items():
+        handles = _mentioned_handles(tweet)
+        rows.append({"row_id": _json_value(row_id), "mention_count": len(handles), "handles": handles})
+    return score, _percentage_details(rows, count, len(df))
 
 
 WORD_RE = re.compile(r"\b\w+(?:['’]\w+)*\b", flags=re.UNICODE)
@@ -543,7 +748,10 @@ def _median_sentence_length(text: str) -> float:
 
 def cv_sentence_length(
     df: pd.DataFrame,
-    tweet_text_col: str = 'tweet') -> Optional[float]:
+    tweet_text_col: str = 'tweet',
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[Optional[float]]:
     """
     Coefficient of variation (std / mean) of the per-text median sentence length.
 
@@ -561,10 +769,18 @@ def cv_sentence_length(
     """
     medians = df[tweet_text_col].dropna().map(_median_sentence_length).dropna()
 
-    if len(medians) < 2:
-        return None
+    score = medians.std(ddof=0) / medians.mean() if len(medians) >= 2 else None
+    if not inspection:
+        return score
 
-    return medians.std(ddof=0) / medians.mean()
+    rows = [
+        {"row_id": _json_value(row_id), "median_sentence_length": _json_value(median)}
+        for row_id, median in medians.items()
+    ]
+    details = {"rows": rows}
+    if score is None:
+        details["reason"] = "Fewer than two texts containing words."
+    return score, details
 
 
 def temporal_peak_entropy(
@@ -572,7 +788,9 @@ def temporal_peak_entropy(
     tweet_date_col: str = 'tweet_date',
     bin_minutes: float = 10,
     window_bins: Optional[int] = 6,
-) -> Optional[float]:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[Optional[float]]:
     """
     Pielou evenness of the activity inside the busiest window of consecutive time bins.
 
@@ -610,10 +828,14 @@ def temporal_peak_entropy(
         window_bins = int(window_bins)
 
     if df.empty or tweet_date_col not in df.columns:
+        if inspection:
+            return None, {"rows": [], "reason": "No activity timestamps available."}
         return None
 
     ts = pd.to_datetime(df[tweet_date_col], utc=True, errors='coerce').dropna()
     if ts.empty:
+        if inspection:
+            return None, {"rows": [], "reason": "No valid activity timestamps."}
         return None
 
     bin_width = pd.Timedelta(minutes=bin_minutes)
@@ -623,8 +845,6 @@ def temporal_peak_entropy(
 
     if window_bins is None:
         # Whole-span evenness: K = number of bins between the oldest and newest activity.
-        if len(counts) < 2:
-            return None
         window_bins = len(counts)
 
     if len(counts) < window_bins:
@@ -636,15 +856,34 @@ def temporal_peak_entropy(
     start = int(np.argmax(window_sums))
     window = counts[start:start + window_bins]
 
-    p = window[window > 0] / window.sum()
-    h = -np.sum(p * np.log(p))
+    score = None
+    if window_bins >= 2:
+        p = window[window > 0] / window.sum()
+        h = -np.sum(p * np.log(p))
+        score = float(np.clip(h / np.log(window_bins), 0.0, 1.0))
+    if not inspection:
+        return score
 
-    return float(np.clip(h / np.log(window_bins), 0.0, 1.0))
+    window_start = full_range[start]
+    details = {
+        "window_start": window_start.isoformat(),
+        "window_end": (window_start + window_bins * bin_width).isoformat(),
+        "rows": [
+            {"bin_start": (window_start + offset * bin_width).isoformat(), "count": int(count)}
+            for offset, count in enumerate(window)
+        ],
+    }
+    if score is None:
+        details["reason"] = "Only one time bin in the observed span."
+    return score, details
 
 
 #find communities in G_sharing and save them as node attributes for later use in Gephi
 
-def get_similarity_hub_score(G_sharing, df, threshold=0.9, username_col="screen name", type_col="row_type", return_communities=False):
+def get_similarity_hub_score(
+    G_sharing, df, threshold=0.9, username_col="screen name", type_col="row_type",
+    return_communities=False, *, inspection=False,
+):
     """
     Compute the similarity hub score based on the largest community in the co-sharing graph.
 
@@ -707,10 +946,18 @@ def get_similarity_hub_score(G_sharing, df, threshold=0.9, username_col="screen 
     score = largest_community_size / n_users if n_users > 0 else 0
     score = score * 100
 
-    if return_communities:
-        return score, list(largest_community)
+    if not (return_communities or inspection):
+        return score
 
-    return score
+    members = list(largest_community)
+    result = (score, members) if return_communities else score
+    if not inspection:
+        return result
+
+    rows = [{"account": _json_value(account)} for account in members]
+    details = _percentage_details(rows, largest_community_size, n_users)
+    details["threshold"] = _json_value(threshold)
+    return result, details
 
 def get_concentration_score(
     G_sharing: nx.Graph,
@@ -718,7 +965,9 @@ def get_concentration_score(
     threshold: float = 0.9,
     username_col: str = "screen name",
     type_col: Optional[str] = "row_type",
-) -> Optional[float]:
+    *,
+    inspection: bool = False,
+) -> _InspectionResult[Optional[float]]:
     """Return concentration 1-J of the reference population, on a 0-1 scale.
 
     Edges with weight < threshold (missing weight defaults to 0) and isolated
@@ -752,13 +1001,35 @@ def get_concentration_score(
     if not set(graph.nodes).issubset(users):
         raise ValueError('Filtered graph nodes are absent from the reference population')
     n_users = len(users)
-    if n_users <= 1:
+    if n_users <= 1 and not inspection:
         return None
 
-    sizes = np.asarray([len(c) for c in nx.connected_components(graph)], dtype=float)
-    return float(np.clip(
-        np.sum(sizes * np.log(sizes)) / (n_users * np.log(n_users)), 0, 1
-    ))
+    if n_users <= 1:
+        # With at most one reference account, only a retained self-loop can form a component.
+        components = [set(graph)] if graph else []
+    else:
+        components = nx.connected_components(graph)
+    if inspection:
+        component_rows = [
+            {"size": len(component), "members": _json_value(list(component))}
+            for component in components
+        ]
+        sizes = np.asarray([row["size"] for row in component_rows], dtype=float)
+    else:
+        sizes = np.asarray([len(component) for component in components], dtype=float)
+
+    score = None
+    if n_users > 1:
+        score = float(np.clip(
+            np.sum(sizes * np.log(sizes)) / (n_users * np.log(n_users)), 0, 1
+        ))
+    if not inspection:
+        return score
+
+    details = {"rows": component_rows, "isolated_count": n_users - graph.number_of_nodes()}
+    if score is None:
+        details["reason"] = "Fewer than two accounts in the reference population."
+    return score, details
 
 
 def compute_bot_likelihood_metrics(

@@ -85,6 +85,35 @@ scores = astrodetection.compute_bot_likelihood_metrics(
 network_viz = astrodetection.create_network(matches, df)
 ```
 
+## Inspecting individual indicators
+
+Call an indicator directly with `inspection=True` to get its usual result and a
+JSON-serializable details dictionary for reporting.
+
+```python
+from astrodetection.utils import check_recent_account
+
+score, details = check_recent_account(
+    df,
+    account_creation_col="createdDate",
+    tweet_date_col="tweet_date",
+    age_days_threshold=30,
+    deduplicate_accounts=True,
+    inspection=True,
+)
+recent_accounts = details["rows"]  # account, created_at, activity_at, age_days
+```
+
+Each row describes an account selected using its earliest recorded activity.
+The `numerator` and `denominator` give the exact counts used for the percentage.
+Creation-week tables list row IDs, or account IDs when deduplication uses an
+account column. The `window_end` of a temporal entropy window is exclusive.
+Undefined indices include the available rows and a `reason`. When an empty input
+would raise a division-by-zero error in `copypasta_score` or `get_top_users`,
+inspection reports `None` for the percentage and includes the zero denominator.
+Existing result pairs stay together as the first element, including the pair
+from `get_similarity_hub_score(..., return_communities=True)`.
+
 # New changes
 
 1. _`semantic_faiss`_ function can now take detect only copypastas based on levenshtein distance, ignoring embeddings, if "skip" is passed as argument in _df_embeddings_use_ field.
