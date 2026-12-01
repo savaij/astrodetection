@@ -4,7 +4,6 @@ import re
 import time
 from typing import Union
 import demoji
-import faiss
 #import fasttext
 import networkx as nx
 import numpy as np
@@ -355,6 +354,8 @@ def create_index_cosine(df_embeddings: pd.DataFrame):
     Returns:
         index: A faiss index which can be used to compute cosine distances more efficiently
     """
+    import faiss  # Optional until the FAISS index is needed.
+
     # FAISS' Python bindings require C-contiguous float32 vectors and an
     # int64 NumPy array for explicit IDs.  Passing the index as a Python list
     # used to be accepted by older releases, but fails in faiss-cpu 1.15.0

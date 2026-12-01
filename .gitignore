@@ -87,6 +87,8 @@ coverage.xml
 .pytest_cache/
 cover/
 tests/*
+!tests/test_domain_age.py
+!tests/debug_domain_age.py
 
 # Translations
 *.mo
