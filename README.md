@@ -114,6 +114,31 @@ inspection reports `None` for the percentage and includes the zero denominator.
 Existing result pairs stay together as the first element, including the pair
 from `get_similarity_hub_score(..., return_communities=True)`.
 
+## Measuring domain age at sharing time
+
+Both `astrodetection` and `astrodetection_light` expose the same functions for
+measuring domain age. Pass a column of expanded HTTP(S) URL lists and a
+column of sharing dates. The extraction keeps one observation per post and
+registrable domain, using the registry section of the bundled Public Suffix List.
+
+```python
+from astrodetection import compute_domain_age_metrics, extract_domain_observations
+
+observations = extract_domain_observations(
+    df,
+    url_col="expanded_urls",
+    date_col="tweet_date",
+    exclude_domains=("t.co",),
+)
+scores = compute_domain_age_metrics(observations, registration_dates)
+```
+
+Supply `registration_dates` as a mapping from the normalized ASCII domains in
+`observations["domain"]` to registration dates. Both functions work offline.
+The result includes the mean of `log1p(age_in_days)`, the number of candidate
+pairs, and the number of valid pairs. Missing or invalid dates and negative
+ages reduce coverage. The mean is `None` if no pair has a valid age.
+
 # New changes
 
 1. _`semantic_faiss`_ function can now take detect only copypastas based on levenshtein distance, ignoring embeddings, if "skip" is passed as argument in _df_embeddings_use_ field.

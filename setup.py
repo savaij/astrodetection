@@ -22,6 +22,8 @@ setup(
         'tqdm',
         'demoji',
         'requests',
+        'idna',
+        'tldextract>=5.1.2',
         'polyleven',
         'ipysigma',
         'numpy',
